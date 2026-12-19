@@ -28,6 +28,8 @@ import requests
 from dotenv import load_dotenv
 from web3 import Web3
 
+import market_prices
+
 load_dotenv()
 
 # ── 多账号配置 ─────────────────────────────────────────────────────────────────
@@ -35,6 +37,26 @@ CHAIN_ID = 137
 SIGNATURE_TYPE = 3  # Polymarket Deposit Wallet (POLY_1271, V2 新钱包类型)
 CLOB_HTTP = "https://clob.polymarket.com"
 CTF_ADDR = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
+POSITION_MANAGER_ADDR = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
+_V2_POSITION_ID_RESERVED_MASK = ((1 << 64) - 1) << 40
+
+
+def is_v2_position_id(asset_id: str) -> bool:
+    """判断是否为 Polymarket Protocol V2 position_id（需走 Exchange V3 / PositionManager）"""
+    try:
+        raw = str(asset_id).strip()
+        value = int(raw, 0) if raw.startswith(("0x", "0X", "0b", "0B", "0o", "0O")) else int(raw)
+    except (TypeError, ValueError):
+        return False
+    return value >= 0 and (value & _V2_POSITION_ID_RESERVED_MASK) == 0
+
+
+def _make_order_args(order_args_cls, asset_id: str, **kwargs):
+    """新 position_id 传 position_id=（自动选 Exchange V3），旧 CTF 传 token_id=（Exchange V2）"""
+    if is_v2_position_id(asset_id):
+        return order_args_cls(position_id=asset_id, **kwargs)
+    return order_args_cls(token_id=asset_id, **kwargs)
+
 
 def _load_accounts():
     """从 .env 加载所有 QUICK 账号: QUICK_PRIVATE_KEY / QUICK_FUNDER (第1个),
@@ -81,12 +103,12 @@ FUNDER = ACCOUNTS[0]["funder"] if ACCOUNTS else ""
 
 # ── 多市场配置 ─────────────────────────────────────────────────────────────────
 MARKETS = {
-    "btc_5m":  {"label": "BTC 5m",  "slug_prefix": "btc-updown-5m",  "duration": 300,  "symbol": "BTC", "variant": "fiveminute",    "rtds": "btc/usd"},
-    "btc_15m": {"label": "BTC 15m", "slug_prefix": "btc-updown-15m", "duration": 900,  "symbol": "BTC", "variant": "fifteenminute", "rtds": "btc/usd"},
-    "btc_1h":  {"label": "BTC 1h",  "slug_prefix": "bitcoin",        "duration": 3600, "symbol": "BTC", "variant": "onehour",       "rtds": "btc/usd", "slug_type": "hourly"},
-    "eth_5m":  {"label": "ETH 5m",  "slug_prefix": "eth-updown-5m",  "duration": 300,  "symbol": "ETH", "variant": "fiveminute",    "rtds": "eth/usd"},
-    "eth_15m": {"label": "ETH 15m", "slug_prefix": "eth-updown-15m", "duration": 900,  "symbol": "ETH", "variant": "fifteenminute", "rtds": "eth/usd"},
-    "eth_1h":  {"label": "ETH 1h",  "slug_prefix": "ethereum",       "duration": 3600, "symbol": "ETH", "variant": "onehour",       "rtds": "eth/usd", "slug_type": "hourly"},
+    "btc_5m":  {"label": "BTC 5m",  "slug_prefix": "btc-updown-5m",  "duration": 300,  "symbol": "BTC"},
+    "btc_15m": {"label": "BTC 15m", "slug_prefix": "btc-updown-15m", "duration": 900,  "symbol": "BTC"},
+    "btc_1h":  {"label": "BTC 1h",  "slug_prefix": "btc-updown-1h",  "duration": 3600, "symbol": "BTC"},
+    "eth_5m":  {"label": "ETH 5m",  "slug_prefix": "eth-updown-5m",  "duration": 300,  "symbol": "ETH"},
+    "eth_15m": {"label": "ETH 15m", "slug_prefix": "eth-updown-15m", "duration": 900,  "symbol": "ETH"},
+    "eth_1h":  {"label": "ETH 1h",  "slug_prefix": "eth-updown-1h",  "duration": 3600, "symbol": "ETH"},
 }
 active_market = "btc_5m"
 active_market_lock = threading.Lock()
@@ -120,8 +142,6 @@ state = {
     "up_book": {"bids": [], "asks": []},
     "down_book": {"bids": [], "asks": []},
 }
-# RTDS 推送缓存: symbol -> price
-_rtds_prices = {"btc/usd": 0.0, "eth/usd": 0.0}
 trade_log = deque(maxlen=50)
 
 
@@ -223,28 +243,9 @@ def get_clob_client():
 
 
 # ── 回合信息 ──────────────────────────────────────────────────────────────────
-def _make_hourly_slug(crypto_name: str, round_ts: int) -> str:
-    """生成 1h 市场的 slug, 如 bitcoin-up-or-down-april-25-2026-11am-et"""
-    from datetime import timedelta
-    # round_ts 是 UTC 整小时, 转换为 ET (UTC-4)
-    et_dt = datetime.fromtimestamp(round_ts, tz=timezone.utc) - timedelta(hours=4)
-    month = et_dt.strftime("%B").lower()  # april
-    day = et_dt.day
-    year = et_dt.year
-    hour = et_dt.hour
-    ampm = "am" if hour < 12 else "pm"
-    h12 = hour % 12
-    if h12 == 0:
-        h12 = 12
-    return f"{crypto_name}-up-or-down-{month}-{day}-{year}-{h12}{ampm}-et"
-
-
-def get_round_token_ids(round_ts: int, slug_prefix: str = "btc-updown-5m", slug_type: str = "") -> dict:
-    """获取回合的 UP/DOWN token_id"""
-    if slug_type == "hourly":
-        slug = _make_hourly_slug(slug_prefix, round_ts)
-    else:
-        slug = f"{slug_prefix}-{round_ts}"
+def get_round_token_ids(round_ts: int, slug_prefix: str = "btc-updown-5m") -> dict:
+    """获取当前回合 UP/DOWN 的资产 ID。"""
+    slug = f"{slug_prefix}-{round_ts}"
     try:
         r = requests.get(
             "https://gamma-api.polymarket.com/events",
@@ -269,58 +270,6 @@ def get_round_token_ids(round_ts: int, slug_prefix: str = "btc-updown-5m", slug_
         return {}
 
 
-def _robust_get_json(url, timeout=5, headers=None) -> dict:
-    """
-    发送 GET 请求并解析为 JSON。
-    首先尝试使用 requests.get，若失败或遭遇非 200 状态码，
-    则自动 fallback 使用系统 curl 命令抓取以绕过 Cloudflare WAF 拦截。
-    """
-    try:
-        r = requests.get(url, timeout=timeout, verify=False, headers=headers)
-        if r.status_code == 200:
-            return r.json()
-    except Exception:
-        pass
-
-    # Fallback: 使用系统 curl
-    import subprocess, json
-    try:
-        headers_list = []
-        if headers:
-            for k, v in headers.items():
-                headers_list.extend(["-H", f"{k}: {v}"])
-        cmd = ["curl", "-s"] + headers_list + [url]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        if res.returncode == 0:
-            return json.loads(res.stdout.strip())
-    except Exception:
-        pass
-    return None
-
-
-def get_strike_price(round_ts: int, duration: int = 300, symbol: str = "BTC", variant: str = "fiveminute") -> tuple:
-    """获取本回合的锚定价。
-    返回 (price, confirmed): confirmed=True 表示数据已稳定可缓存。
-    注: 统一用 variant=fiveminute, 因为 fifteenminute/onehour variant
-    返回的是整点 openPrice 而非该回合真实起始价。
-    """
-    try:
-        start = datetime.fromtimestamp(round_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        end = datetime.fromtimestamp(round_ts + duration, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        url = (f"https://polymarket.com/api/crypto/crypto-price?symbol={symbol}"
-               f"&eventStartTime={start}&variant=fiveminute&endDate={end}")
-        data = _robust_get_json(url, timeout=5, headers={"User-Agent": "Mozilla/5.0"})
-        if data:
-            op = data.get("openPrice")
-            incomplete = data.get("incomplete", False)
-            if op is not None and float(op) > 0:
-                # incomplete=True 表示数据可能不准, 需要继续重试
-                return float(op), not incomplete
-    except Exception:
-        pass
-    return 0, False
-
-
 # ── Token 余额查询 ───────────────────────────────────────────────────────────
 _ctf_abi = json.loads(
     '[{"inputs":[{"name":"account","type":"address"},{"name":"id","type":"uint256"}],'
@@ -329,10 +278,11 @@ _ctf_abi = json.loads(
 )
 
 def get_token_balance(w3, token_id: str) -> float:
-    """查询当前账号 CTF token 持仓 (shares)"""
+    """查询当前账号 CTF / PositionManager token 持仓 (shares)"""
     try:
         funder = _current_account()["funder"]
-        ctf = w3.eth.contract(address=w3.to_checksum_address(CTF_ADDR), abi=_ctf_abi)
+        contract_addr = POSITION_MANAGER_ADDR if is_v2_position_id(token_id) else CTF_ADDR
+        ctf = w3.eth.contract(address=w3.to_checksum_address(contract_addr), abi=_ctf_abi)
         bal = ctf.functions.balanceOf(w3.to_checksum_address(funder), int(token_id)).call()
         return bal / 1e6
     except Exception:
@@ -365,8 +315,9 @@ def execute_buy(side: str, amount_usd: float) -> dict:
 
         buy_price = round(min(price + BUY_SLIPPAGE, 0.99), 2)
 
-        args = MarketOrderArgs(
-            token_id=token_id,
+        args = _make_order_args(
+            MarketOrderArgs,
+            token_id,
             amount=round(amount_usd, 2),
             price=buy_price,
             side=BUY,
@@ -428,8 +379,9 @@ def execute_sell(side: str, amount) -> dict:
 
         sell_price = round(max((bid if bid > 0 else 0.5) - SELL_SLIPPAGE, 0.01), 2)
 
-        args = MarketOrderArgs(
-            token_id=token_id,
+        args = _make_order_args(
+            MarketOrderArgs,
+            token_id,
             amount=round(shares, 2),
             price=sell_price,
             side=SELL,
@@ -541,8 +493,9 @@ def execute_limit_order(side: str, buy_or_sell: str, limit_price: float, amount_
         from py_clob_client_v2.clob_types import OrderArgs, OrderType
         from py_clob_client_v2.order_builder.constants import BUY, SELL
 
-        args = OrderArgs(
-            token_id=token_id,
+        args = _make_order_args(
+            OrderArgs,
+            token_id,
             price=limit_price,
             size=shares,
             side=BUY if buy_or_sell == "buy" else SELL,
@@ -582,6 +535,7 @@ def state_worker():
     last_market_key = ""
 
     while True:
+        strike_pending = False
         try:
             with active_market_lock:
                 mkt_key = active_market
@@ -594,17 +548,12 @@ def state_worker():
                 strike_confirmed_round = 0
                 last_market_key = mkt_key
 
-            # 更新 RTDS → state.crypto_current
-            rtds_key = mkt["rtds"]
-            with state_lock:
-                state["crypto_current"] = _rtds_prices.get(rtds_key, 0.0)
-
             now = int(time.time())
             round_ts = now - (now % duration)
 
             # ── 新回合检测 ──
             if round_ts != last_round:
-                token_ids = get_round_token_ids(round_ts, mkt["slug_prefix"], mkt.get("slug_type", ""))
+                token_ids = get_round_token_ids(round_ts, mkt["slug_prefix"])
                 if token_ids:
                     with state_lock:
                         state["round_ts"] = round_ts
@@ -621,23 +570,15 @@ def state_worker():
             with state_lock:
                 current_round = state["round_ts"]
 
-            strike_pending = False
             if current_round > 0 and strike_confirmed_round != current_round:
                 strike_pending = True
-                strike, confirmed = get_strike_price(current_round, duration, mkt["symbol"], mkt["variant"])
+                strike = market_prices.price_to_beat(mkt["symbol"], duration, current_round)
                 if strike > 0:
                     with state_lock:
-                        state["strike"] = strike
-                    if confirmed:
-                        strike_confirmed_round = current_round
-                        rt = datetime.fromtimestamp(current_round).strftime("%H:%M:%S")
-                        print(f"📌 [{mkt['label']}] 回合 {rt} 锚定价: ${strike:,.2f}")
-                        strike_pending = False
-                    elif not hasattr(state_worker, '_strike_notified') or state_worker._strike_notified != current_round:
-                        state_worker._strike_notified = current_round
-                        rt = datetime.fromtimestamp(current_round).strftime("%H:%M:%S")
-                        print(f"⏳ [{mkt['label']}] 回合 {rt} 锚定价(未确认): ${strike:,.2f}")
-
+                        if state["round_ts"] == current_round:
+                            state["strike"] = strike
+                            strike_confirmed_round = current_round
+                            strike_pending = False
 
             # ── 资产查询 (pUSD 和持仓, 走 CLOB API 不消耗 Alchemy CU, 每5秒刷新) ──
             with state_lock:
@@ -819,7 +760,9 @@ async def ws_handler(request):
                 data = dict(state)
             with active_market_lock:
                 data["active_market"] = active_market
-            data["market_label"] = MARKETS.get(active_market, {}).get("label", "")
+            market = MARKETS[data["active_market"]]
+            data["market_label"] = market["label"]
+            data["crypto_current"] = market_prices.spot_price(market["symbol"])
             data["trades"] = list(trade_log)
             data["server_time"] = time.time()
             # 账号信息
@@ -1543,11 +1486,11 @@ header {
                         <div id="strike" class="price-value">--</div>
                     </div>
                     <div class="price-item">
-                        <div class="price-label">💰 <span id="crypto-label">BTC</span> 现价</div>
+                        <div class="price-label">💰 <span id="crypto-label">BTC</span> 现价 · Coinbase</div>
                         <div id="crypto-current" class="price-value">--</div>
                     </div>
                     <div class="price-item">
-                        <div id="diff" class="diff">--</div>
+                        <div id="diff" title="Coinbase 现价与 Polymarket 锚定价之差，仅供参考" class="diff">--</div>
                     </div>
                 </div>
                 <div style="display:flex; align-items:center; gap:16px">
@@ -2117,6 +2060,8 @@ connect();
 
 def _start_workers():
     """启动后台工作线程"""
+    if not _embedded:
+        threading.Thread(target=lambda: asyncio.run(market_prices.stream_prices()), daemon=True).start()
     threading.Thread(target=state_worker, daemon=True).start()
     threading.Thread(target=clob_price_worker, daemon=True).start()
     if ACCOUNTS:

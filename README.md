@@ -23,7 +23,11 @@ https://polyechotrade.com/
 
 ## 关于“净持仓”排名原理
 
-很多数据接口（如 Polymarket Data API）只能看到作为 Taker 的交易量。本工具通过直接扫描 Polygon 链上 CTF 合约的 `TransferSingle` 事件，能够精准捕获 `Maker下单`、`Taker吃单` 甚至 `直接钱包转账` 行为，从而为你还原**最真实、无死角的净持仓排名**。
+排行榜扫描 Polygon 上 CTF 和 PositionManager 合约的 `TransferSingle` 与 `TransferBatch` 事件，按地址汇总扫描范围内的转入和转出，再抵消同一市场中相等的 UP 和 DOWN 份额。扫描起点之前已建立的仓位可能不会完整显示。
+
+## 现价和锚定价
+
+面板显示 Coinbase 的 BTC/USD 或 ETH/USD 现货价。行情中断时会尝试通过 REST 接口补取，超过 15 秒没有新报价时会清空现价和价差。锚定价取自 Polymarket 当前回合的 `priceToBeat`。两者的价差仅供参考，实际结算以 Polymarket 公布的结果为准。
 
 ## 环境要求
 

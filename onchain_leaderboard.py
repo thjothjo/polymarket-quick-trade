@@ -2,7 +2,7 @@
 """
 onchain_leaderboard.py — 链上持仓排行榜 (实时 Top 20)
 
-通过扫描 CTF 合约的 TransferSingle 事件重建每个地址的净持仓，
+通过扫描 CTF 和 PositionManager 的单笔、批量转账事件重建每个地址的净持仓，
 包括 maker + taker + 直接转账，解决 DATA-API 只显示 taker 的问题。
 
 用法:
@@ -24,13 +24,21 @@ import requests
 from dotenv import load_dotenv
 from web3 import Web3
 
+import market_prices
+
 load_dotenv()
 
 # ── 配置 ──────────────────────────────────────────────────────────────────────
 CTF_ADDR = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
+POSITION_MANAGER_ADDR = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
 TRANSFER_SINGLE_TOPIC = Web3.keccak(
     text="TransferSingle(address,address,address,uint256,uint256)"
 )
+TRANSFER_BATCH_TOPIC = Web3.keccak(
+    text="TransferBatch(address,address,address,uint256[],uint256[])"
+)
+_TRANSFER_SINGLE_HEX = TRANSFER_SINGLE_TOPIC.hex().lower().removeprefix("0x")
+_TRANSFER_BATCH_HEX = TRANSFER_BATCH_TOPIC.hex().lower().removeprefix("0x")
 ZERO_ADDR = "0x" + "0" * 40
 ROUND_DURATION = 300  # 5 分钟
 
@@ -211,31 +219,11 @@ def get_current_round_ts() -> int:
     return now - (now % ROUND_DURATION)
 
 
-
-
-def _make_hourly_slug(round_ts: int) -> str:
-    """生成 1h 市场的 slug, 如 bitcoin-up-or-down-may-16-2026-5am-et"""
-    from datetime import timedelta
-    et_dt = datetime.fromtimestamp(round_ts, tz=timezone.utc) - timedelta(hours=4)
-    month = et_dt.strftime("%B").lower()
-    day = et_dt.day
-    year = et_dt.year
-    hour = et_dt.hour
-    ampm = "am" if hour < 12 else "pm"
-    h12 = hour % 12
-    if h12 == 0:
-        h12 = 12
-    return f"bitcoin-up-or-down-{month}-{day}-{year}-{h12}{ampm}-et"
-
-
 def get_round_token_ids(round_ts: int, prefix: str = "5m") -> Optional[dict]:
     """获取回合的 UP/DOWN token_id (含重试)
     prefix: "5m", "15m", "1h"
     """
-    if prefix == "1h":
-        slug = _make_hourly_slug(round_ts)
-    else:
-        slug = f"btc-updown-{prefix}-{round_ts}"
+    slug = f"btc-updown-{prefix}-{round_ts}"
     for attempt in range(3):
         try:
             r = requests.get(
@@ -287,7 +275,7 @@ def ts_to_block(w3, ts: int) -> int:
 
 # ── 链上事件扫描 ──────────────────────────────────────────────────────────────
 def scan_transfers(w3, from_block: int, to_block: int, quiet: bool = False) -> list:
-    """扫描 CTF 合约的 TransferSingle 事件 (并发 RPC)"""
+    """扫描 CTF 与 PositionManager 合约的 TransferSingle/TransferBatch 事件 (并发 RPC)"""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     total_blocks = to_block - from_block + 1
     if total_blocks <= 0:
@@ -295,7 +283,11 @@ def scan_transfers(w3, from_block: int, to_block: int, quiet: bool = False) -> l
 
     BATCH = 5
     WORKERS = 3
-    ctf_cs = w3.to_checksum_address(CTF_ADDR)
+    scan_addrs = [
+        w3.to_checksum_address(CTF_ADDR),
+        w3.to_checksum_address(POSITION_MANAGER_ADDR),
+    ]
+    scan_topics = [[TRANSFER_SINGLE_TOPIC, TRANSFER_BATCH_TOPIC]]
 
     # 构建批次列表
     batches = []
@@ -309,8 +301,8 @@ def scan_transfers(w3, from_block: int, to_block: int, quiet: bool = False) -> l
     def _fetch_batch(idx, start, end):
         try:
             logs = w3.eth.get_logs({
-                "address": ctf_cs,
-                "topics": [TRANSFER_SINGLE_TOPIC],
+                "address": scan_addrs,
+                "topics": scan_topics,
                 "fromBlock": start,
                 "toBlock": end,
             })
@@ -322,8 +314,8 @@ def scan_transfers(w3, from_block: int, to_block: int, quiet: bool = False) -> l
             for b in range(start, end + 1):
                 try:
                     logs = w3.eth.get_logs({
-                        "address": ctf_cs,
-                        "topics": [TRANSFER_SINGLE_TOPIC],
+                        "address": scan_addrs,
+                        "topics": scan_topics,
                         "fromBlock": b,
                         "toBlock": b,
                     })
@@ -358,11 +350,12 @@ def scan_transfers(w3, from_block: int, to_block: int, quiet: bool = False) -> l
 
 def build_balances(logs: list, target_token_ids: set, w3):
     """
-    从 TransferSingle 事件构建余额表
+    从 TransferSingle/TransferBatch 事件构建余额表
     返回: (balances, block_map)
         balances:  {token_id: {address: shares}}
         block_map: {token_id: {address: [block_numbers...]}}
     """
+    from eth_abi import decode as abi_decode
     balances = defaultdict(lambda: defaultdict(float))
     block_map = defaultdict(lambda: defaultdict(list))
     _cs_cache = {}  # checksum 缓存
@@ -373,31 +366,44 @@ def build_balances(logs: list, target_token_ids: set, w3):
         return _cs_cache[hex40]
 
     for log_entry in logs:
+        topics = log_entry["topics"]
+        if len(topics) < 4:
+            continue
+        topic0 = (topics[0].hex() if hasattr(topics[0], "hex") else str(topics[0])).lower().removeprefix("0x")
+
         data = log_entry["data"]
         if isinstance(data, str):
-            data = bytes.fromhex(data[2:])
+            data = bytes.fromhex(data.removeprefix("0x"))
         elif hasattr(data, "hex"):
             data = bytes(data)
 
-        token_id = str(int.from_bytes(data[:32], "big"))
-        if token_id not in target_token_ids:
+        if topic0 == _TRANSFER_SINGLE_HEX:
+            if len(data) < 64:
+                continue
+            pairs = ((str(int.from_bytes(data[:32], "big")), int.from_bytes(data[32:64], "big") / 1e6),)
+        elif topic0 == _TRANSFER_BATCH_HEX:
+            try:
+                ids, values = abi_decode(["uint256[]", "uint256[]"], data)
+            except Exception:
+                continue
+            pairs = tuple((str(tid), val / 1e6) for tid, val in zip(ids, values))
+        else:
             continue
 
-        shares = int.from_bytes(data[32:64], "big") / 1e6
         block_num = log_entry["blockNumber"]
-
-        topics = log_entry["topics"]
-        from_hex = topics[2].hex()[-40:] if hasattr(topics[2], "hex") else topics[2][-40:]
-        to_hex = topics[3].hex()[-40:] if hasattr(topics[3], "hex") else topics[3][-40:]
+        from_hex = (topics[2].hex() if hasattr(topics[2], "hex") else str(topics[2]))[-40:]
+        to_hex = (topics[3].hex() if hasattr(topics[3], "hex") else str(topics[3]))[-40:]
         from_addr = _checksum(from_hex)
         to_addr = _checksum(to_hex)
 
-        if from_addr != ZERO_ADDR:
-            balances[token_id][from_addr] -= shares
-
-        if to_addr != ZERO_ADDR:
-            balances[token_id][to_addr] += shares
-            block_map[token_id][to_addr].append(block_num)
+        for token_id, shares in pairs:
+            if token_id not in target_token_ids:
+                continue
+            if from_addr != ZERO_ADDR:
+                balances[token_id][from_addr] -= shares
+            if to_addr != ZERO_ADDR:
+                balances[token_id][to_addr] += shares
+                block_map[token_id][to_addr].append(block_num)
 
     return balances, block_map
 
@@ -526,19 +532,6 @@ def net_positions(balances: dict, token_ids: dict):
 
 
 # ── BTC 价格获取 ─────────────────────────────────────────────────────────────
-_price_session = None
-_cached_strike = {"round_ts": 0, "price": 0.0}
-
-def _get_price_session():
-    global _price_session
-    if _price_session is None:
-        import urllib3
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        _price_session = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(max_retries=2)
-        _price_session.mount("https://", adapter)
-    return _price_session
-
 def _robust_get_json(session, url, timeout=5, headers=None) -> dict:
     """
     发送 GET 请求并解析为 JSON。
@@ -568,164 +561,32 @@ def _robust_get_json(session, url, timeout=5, headers=None) -> dict:
     return None
 
 
-def get_strike_price(round_ts: int) -> float:
-    """获取本回合的锚定价 (strike), 每回合只需获取一次"""
-    global _cached_strike
-    if _cached_strike["round_ts"] == round_ts and _cached_strike["price"] > 0:
-        return _cached_strike["price"]
-    try:
-        from datetime import timezone as tz
-        start_iso = datetime.fromtimestamp(round_ts, tz=tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        end_iso = datetime.fromtimestamp(round_ts + ROUND_DURATION, tz=tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        url = f"https://polymarket.com/api/crypto/crypto-price?symbol=BTC&eventStartTime={start_iso}&variant=fiveminute&endDate={end_iso}"
-        s = _get_price_session()
-        data = _robust_get_json(s, url, timeout=5, headers={"User-Agent": "Mozilla/5.0"})
-        if data:
-            price = float(data.get("openPrice") or 0)
-            if price > 0:
-                _cached_strike = {"round_ts": round_ts, "price": price}
-                return price
-    except Exception:
-        pass
-    return _cached_strike["price"]
-
-_btc_prices = {"strike": 0.0, "current": 0.0, "round_ts": 0,
+_btc_prices = {"strike": 0.0, "round_ts": 0,
                "up_price": 0.0, "down_price": 0.0, "token_ids": {},
-               "strike_15m": 0.0, "strike_1h": 0.0,
-               "_last_15m_ts": 0, "_last_1h_ts": 0}
+               "strike_15m": 0.0, "strike_1h": 0.0}
 _btc_price_lock = threading.Lock()
 
+
 def _btc_price_ws_worker():
-    """后台线程: 通过 Polymarket RTDS WebSocket 接收实时 BTC 价格
-    - 当前价: Chainlink Data Streams via WebSocket (每秒更新)
-    - 锚定价: Polymarket crypto-price REST API (每回合一次)
-    """
+    """Run spot quotes, round references and order books independently."""
     import asyncio, json as _json
-
-    def _detect_proxy():
-        """自动检测代理设置"""
-        import socket
-        # 1. 检查环境变量
-        for key in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY",
-                     "http_proxy", "HTTP_PROXY"):
-            val = os.environ.get(key, "").strip()
-            if val:
-                return val
-        # 2. 探测常见本地代理端口
-        for port in (9098, 9099, 7890, 7897, 1080, 8080):
-            try:
-                s = socket.create_connection(("127.0.0.1", port), timeout=0.3)
-                s.close()
-                return f"http://127.0.0.1:{port}"
-            except (OSError, socket.timeout):
-                continue
-        return None
-
-
     ws_kwargs = dict(ping_interval=20, ping_timeout=10, close_timeout=5)
 
-    async def _run_rtds():
-        import websockets
-        s = _get_price_session()
-        from datetime import timezone as tz
-        last_strike_round = 0
-
+    async def _poll_strikes():
         while True:
-            try:
-                async with websockets.connect(
-                    "wss://ws-live-data.polymarket.com", **ws_kwargs,
-                ) as ws:
-                    # 订阅所有 Chainlink 实时价格 (不带 filter 可同时收 BTC + ETH)
-                    sub = {"action": "subscribe", "subscriptions": [
-                        {"topic": "crypto_prices_chainlink", "type": "*"}
-                    ]}
-                    await ws.send(_json.dumps(sub))
-
-                    async for raw in ws:
-                        if not raw or not raw.strip():
+            with _btc_price_lock:
+                round_ts = _btc_prices["round_ts"]
+            if round_ts:
+                for key, duration in (("strike", 300), ("strike_15m", 900), ("strike_1h", 3600)):
+                    start = round_ts // duration * duration
+                    with _btc_price_lock:
+                        if _btc_prices[key] > 0:
                             continue
-                        try:
-                            data = _json.loads(raw)
-                        except ValueError:
-                            continue
-
-                        # 解析价格推送
-                        payload = data.get("payload", {})
-                        if isinstance(payload, dict) and payload.get("value"):
-                            price = float(payload["value"])
-                            symbol = payload.get("symbol", "").lower()
-                            if price > 0 and symbol == "btc/usd":
-                                with _btc_price_lock:
-                                    _btc_prices["current"] = price
-                            # 同步到 quick_trade (嵌入模式)
-                            if price > 0 and symbol in ("btc/usd", "eth/usd"):
-                                try:
-                                    import quick_trade
-                                    quick_trade._rtds_prices[symbol] = price
-                                except Exception:
-                                    pass
-
-                        # 检查是否需要更新锚定价 (每回合一次)
-                        with _btc_price_lock:
-                            round_ts = _btc_prices["round_ts"]
-                        if round_ts > 0 and last_strike_round != round_ts:
-                            try:
-                                start_iso = datetime.fromtimestamp(round_ts, tz=tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                                end_iso = datetime.fromtimestamp(round_ts + ROUND_DURATION, tz=tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                                url = f"https://polymarket.com/api/crypto/crypto-price?symbol=BTC&eventStartTime={start_iso}&variant=fiveminute&endDate={end_iso}"
-                                data = _robust_get_json(s, url, timeout=5, headers={"User-Agent": "Mozilla/5.0"})
-                                if data:
-                                    strike = float(data.get("openPrice") or 0)
-                                    if strike > 0:
-                                        with _btc_price_lock:
-                                            _btc_prices["strike"] = strike
-                                        last_strike_round = round_ts
-                            except Exception:
-                                pass
-
-                        # 15分钟 / 1小时 strike (每10秒检查一次)
-                        if time.time() - getattr(_run_rtds, '_last_multi_check', 0) > 10:
-                            _run_rtds._last_multi_check = time.time()
-                            try:
-                                now_utc = datetime.now(tz=tz.utc)
-                                # 15m 对齐
-                                m15 = now_utc.minute // 15 * 15
-                                ts_15m = int(now_utc.replace(minute=m15, second=0, microsecond=0).timestamp())
-                                # 1h 对齐
-                                ts_1h = int(now_utc.replace(minute=0, second=0, microsecond=0).timestamp())
-                                headers_ua = {"User-Agent": "Mozilla/5.0"}
-                                with _btc_price_lock:
-                                    last_15m = _btc_prices["_last_15m_ts"]
-                                    last_1h = _btc_prices["_last_1h_ts"]
-                                if ts_15m != last_15m:
-                                    s15 = datetime.fromtimestamp(ts_15m, tz=tz.utc)
-                                    e15 = datetime.fromtimestamp(ts_15m + 900, tz=tz.utc)
-                                    url15 = f"https://polymarket.com/api/crypto/crypto-price?symbol=BTC&eventStartTime={s15.strftime('%Y-%m-%dT%H:%M:%SZ')}&variant=fiveminute&endDate={e15.strftime('%Y-%m-%dT%H:%M:%SZ')}"
-                                    data15 = _robust_get_json(s, url15, timeout=5, headers=headers_ua)
-                                    if data15:
-                                        op15 = data15.get("openPrice")
-                                        if op15 is not None and float(op15) > 0:
-                                            with _btc_price_lock:
-                                                _btc_prices["strike_15m"] = float(op15)
-                                                _btc_prices["_last_15m_ts"] = ts_15m
-                                if ts_1h != last_1h:
-                                    s1h = datetime.fromtimestamp(ts_1h, tz=tz.utc)
-                                    e1h = datetime.fromtimestamp(ts_1h + 3600, tz=tz.utc)
-                                    url1h = f"https://polymarket.com/api/crypto/crypto-price?symbol=BTC&eventStartTime={s1h.strftime('%Y-%m-%dT%H:%M:%SZ')}&variant=fiveminute&endDate={e1h.strftime('%Y-%m-%dT%H:%M:%SZ')}"
-                                    data1h = _robust_get_json(s, url1h, timeout=5, headers=headers_ua)
-                                    if data1h:
-                                        op1h = data1h.get("openPrice")
-                                        if op1h is not None and float(op1h) > 0:
-                                            with _btc_price_lock:
-                                                _btc_prices["strike_1h"] = float(op1h)
-                                                _btc_prices["_last_1h_ts"] = ts_1h
-                            except Exception:
-                                pass
-
-            except Exception:
-                pass
-            # 断线重连
-            await asyncio.sleep(2)
+                    price = await asyncio.to_thread(market_prices.price_to_beat, "BTC", duration, start)
+                    with _btc_price_lock:
+                        if _btc_prices["round_ts"] // duration * duration == start:
+                            _btc_prices[key] = price
+            await asyncio.sleep(3)
 
     async def _run_clob():
         """CLOB Market WS: 订阅 UP/DOWN 价格变动"""
@@ -839,7 +700,7 @@ def _btc_price_ws_worker():
             await asyncio.sleep(3)
 
     async def _run_all():
-        await asyncio.gather(_run_rtds(), _run_clob(), _poll_clob_prices())
+        await asyncio.gather(market_prices.stream_prices(), _poll_strikes(), _run_clob(), _poll_clob_prices())
 
     asyncio.run(_run_all())
 
@@ -852,8 +713,10 @@ def set_price_round(round_ts: int, token_ids: dict = None):
     """设置当前回合时间和 token_ids (供价格线程使用)"""
     with _btc_price_lock:
         if _btc_prices["round_ts"] != round_ts:
+            for key, duration in (("strike", 300), ("strike_15m", 900), ("strike_1h", 3600)):
+                if _btc_prices["round_ts"] // duration != round_ts // duration:
+                    _btc_prices[key] = 0.0
             _btc_prices["round_ts"] = round_ts
-            _btc_prices["current"] = 0.0
             _btc_prices["up_price"] = 0.0
             _btc_prices["down_price"] = 0.0
         if token_ids:
@@ -862,7 +725,7 @@ def set_price_round(round_ts: int, token_ids: dict = None):
 def get_btc_prices() -> tuple:
     """返回 (锚定价, 当前价)"""
     with _btc_price_lock:
-        return _btc_prices["strike"], _btc_prices["current"]
+        return _btc_prices["strike"], market_prices.spot_price("BTC")
 
 _PRICE_LINE_NUM = 3  # 价格行在终端中的行号 (清屏后)
 _PRICE_LINE_W = 163  # 行宽度
@@ -880,7 +743,7 @@ def _format_price_line() -> str:
     parts = []
     # 现价
     if btc_price > 0:
-        parts.append(f"💰 现价: ${btc_price:,.2f}")
+        parts.append(f"💰 Coinbase 现价: ${btc_price:,.2f}")
     # 三个锚定价 + 各自差值
     def _strike_part(label, s):
         if s <= 0:
@@ -946,7 +809,7 @@ def display_leaderboard(
     print("═" * W)
     header = f"  🏆 BTC 5m 链上持仓排行榜  |  回合 {round_time}  |  剩余 {remaining}s  |  区块 {scan_block}  |  📡 链上 maker+taker"
     print(header)
-    # BTC 价格行 (Polymarket RTDS WebSocket)
+    # BTC 价格行 (Coinbase USD 现货)
     price_line = _format_price_line()
     if price_line:
         print(price_line)
@@ -1437,6 +1300,7 @@ def main():
     target_set = set(token_ids.values())
 
     # ── 15m / 1h 额外 token_ids (共用同一套区块扫描) ──
+    _extra_rounds = {}
     _extra_tids = {}  # {"15m": {"up": tid, "down": tid}, "1h": ...}
     now_ts = int(time.time())
     for tf_key, duration in [("15m", 900), ("1h", 3600)]:
@@ -1444,6 +1308,7 @@ def main():
         tids = get_round_token_ids(tf_round, prefix=tf_key)
         if tids:
             _extra_tids[tf_key] = tids
+            _extra_rounds[tf_key] = tf_round
             target_set |= set(tids.values())
             print(f"   {tf_key} tokens: UP={list(tids.values())[0][:16]}... DN={list(tids.values())[1][:16]}...")
         else:
@@ -1457,11 +1322,11 @@ def main():
 
     print(f"   起始区块: {start_block} (往前 {args.lookback}s)")
 
-    # 启动 BTC 实时价格 WebSocket (Polymarket RTDS Chainlink Data Streams)
+    # 启动 BTC 实时价格 WebSocket (Coinbase USD 现货)
     set_price_round(current_round_ts, token_ids)
     start_btc_price_feed()
 
-    # 启动 Quick Trade 面板 (嵌入模式, 共享 RTDS 价格)
+    # 启动 Quick Trade 面板 (嵌入模式, 共享现价)
     try:
         import quick_trade
         quick_trade.start_embedded()
@@ -1507,6 +1372,8 @@ def main():
 
                 current_block = w3.eth.block_number
                 if scan_from > current_block:
+                    if args.once:
+                        return
                     time.sleep(1)
                     continue
 
@@ -1534,15 +1401,11 @@ def main():
                 try:
                     for tf_key, duration in [("15m", 900), ("1h", 3600)]:
                         tf_round = now_ts - (now_ts % duration)
-                        old_tids = _scan_state.get("extra_tids", {}).get(tf_key)
-                        if old_tids:
-                            # 检查是否已过期
-                            old_vals = set(old_tids.values())
-                        else:
-                            old_vals = set()
-                        # 每个回合只需刷新一次
+                        if _extra_rounds.get(tf_key) == tf_round:
+                            continue
                         new_tids = get_round_token_ids(tf_round, prefix=tf_key)
-                        if new_tids and set(new_tids.values()) != old_vals:
+                        if new_tids:
+                            _extra_rounds[tf_key] = tf_round
                             with _scan_lock:
                                 _scan_state.setdefault("extra_tids", {})[tf_key] = new_tids
                                 extra_all = set()
@@ -1577,16 +1440,23 @@ def main():
                         for addr, blocks in addr_blocks.items():
                             cumulative_blocks[tid][addr].extend(blocks)
                     _scan_state["last_scanned_block"] = current_block
+                if args.once:
+                    return
 
             except Exception as e:
+                if args.once:
+                    raise
                 import traceback
                 print(f"\n   ❌ 扫描异常: {e}", flush=True)
                 traceback.print_exc()
             time.sleep(3)
 
     # 启动扫描线程
-    scan_thread = threading.Thread(target=_scan_worker, daemon=True)
-    scan_thread.start()
+    if args.once:
+        # 单次显示必须等初次扫描完成，否则只会输出空榜。
+        _scan_worker()
+    else:
+        threading.Thread(target=_scan_worker, daemon=True).start()
 
     try:
         while True:
